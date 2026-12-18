@@ -1,0 +1,30 @@
+name: Test
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-go@v6
+        with:
+          go-version: '1.27.x'
+      - name: Run ssh tests
+        env:
+          CGO_ENABLED: '0'
+        run: go test ./ssh
+      - name: Verify PATCH.diff checksum and clean reverse apply
+        run: |
+          echo "1b2310588ac887740d0f763f17cea6a2d8bacd6e0e559990f967d28c41f3d9b1  PATCH.diff" | sha256sum -c -
+          tmp=$(mktemp -d)
+          trap 'rm -rf "$tmp"' EXIT
+          tar --exclude=.git --exclude=.github --exclude=PATCH.diff --exclude=PATCH.md -cf - . | tar -xf - -C "$tmp"
+          GIT_CEILING_DIRECTORIES="$(dirname "$tmp")" git -C "$tmp" apply --check -R "$PWD/PATCH.diff"

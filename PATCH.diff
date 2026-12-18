@@ -1,0 +1,1392 @@
+diff --git a/ssh/client.go b/ssh/client.go
+index 89f0def..0f7692b 100644
+--- a/ssh/client.go
++++ b/ssh/client.go
+@@ -69,6 +69,10 @@ func NewClient(c Conn, chans <-chan NewChannel, reqs <-chan *Request) *Client {
+ // as the underlying transport.  The Request and NewChannel channels
+ // must be serviced or the connection will hang.
+ func NewClientConn(c net.Conn, addr string, config *ClientConfig) (Conn, <-chan NewChannel, <-chan *Request, error) {
++	if err := config.checkEmptyMACs(); err != nil {
++		c.Close()
++		return nil, nil, nil, err
++	}
+ 	fullConf := *config
+ 	fullConf.SetDefaults()
+ 	if fullConf.HostKeyCallback == nil {
+diff --git a/ssh/common.go b/ssh/common.go
+index 544eb93..b8fe769 100644
+--- a/ssh/common.go
++++ b/ssh/common.go
+@@ -8,11 +8,13 @@ import (
+ 	"crypto"
+ 	"crypto/fips140"
+ 	"crypto/rand"
++	"errors"
+ 	"fmt"
+ 	"io"
+ 	"math"
+ 	"slices"
+ 	"sync"
++	"time"
+ 
+ 	_ "crypto/sha1"
+ 	_ "crypto/sha256"
+@@ -60,6 +62,9 @@ const (
+ 	KeyExchangeDHGEXSHA256       = "diffie-hellman-group-exchange-sha256"
+ 	// KeyExchangeMLKEM768X25519 is supported from Go 1.24.
+ 	KeyExchangeMLKEM768X25519 = "mlkem768x25519-sha256"
++	// KeyExchangeMLKEM1024SHA384 is mlkem1024-sha384 of
++	// draft-becker-cnsa2-ssh-profile-07, Appendix A.1.
++	KeyExchangeMLKEM1024SHA384 = "mlkem1024-sha384"
+ 
+ 	// An alias for KeyExchangeCurve25519SHA256. This kex ID will be added if
+ 	// KeyExchangeCurve25519SHA256 is requested for backward compatibility with
+@@ -84,6 +89,7 @@ var (
+ 	// supportedKexAlgos specifies key-exchange algorithms implemented by this
+ 	// package in preference order, excluding those with security issues.
+ 	supportedKexAlgos = []string{
++		KeyExchangeMLKEM1024SHA384,
+ 		KeyExchangeMLKEM768X25519,
+ 		KeyExchangeCurve25519,
+ 		KeyExchangeECDHP256,
+@@ -539,6 +545,11 @@ type Config struct {
+ 	// unspecified, a size suitable for the chosen cipher is used.
+ 	RekeyThreshold uint64
+ 
++	// RekeyInterval, when positive, is the longest a connection uses the keys
++	// of one key exchange: once that long has passed since a key exchange
++	// completed, a new key exchange is started. Zero starts none by time.
++	RekeyInterval time.Duration
++
+ 	// The allowed key exchanges algorithms. If unspecified then a default set
+ 	// of algorithms is used. Unsupported values are silently ignored.
+ 	KeyExchanges []string
+@@ -550,6 +561,12 @@ type Config struct {
+ 	// The allowed MAC algorithms. If unspecified then a sensible default is
+ 	// used. Unsupported values are silently ignored.
+ 	MACs []string
++
++	// EmptyMACs sends an empty MAC algorithm list in both directions of the
++	// KEXINIT instead of the default list when MACs is empty. A connection
++	// created from a Config with EmptyMACs set and a non-empty MACs is
++	// refused. With an empty MAC list only an AEAD cipher can be agreed.
++	EmptyMACs bool
+ }
+ 
+ // SetDefaults sets sensible values for unset fields in config. This is
+@@ -586,7 +603,7 @@ func (c *Config) SetDefaults() {
+ 	}
+ 	c.KeyExchanges = kexs
+ 
+-	if len(c.MACs) == 0 {
++	if len(c.MACs) == 0 && !c.EmptyMACs {
+ 		c.MACs = defaultMACs
+ 	}
+ 	var macs []string
+@@ -608,6 +625,19 @@ func (c *Config) SetDefaults() {
+ 	}
+ }
+ 
++// errEmptyMACsWithMACs is returned when a connection is created from a Config
++// that sets both EmptyMACs and a non-empty MACs.
++var errEmptyMACsWithMACs = errors.New("ssh: Config.EmptyMACs is set and Config.MACs is not empty; set one of them")
++
++// checkEmptyMACs returns errEmptyMACsWithMACs when c sets EmptyMACs and lists
++// any MAC in MACs.
++func (c *Config) checkEmptyMACs() error {
++	if c.EmptyMACs && len(c.MACs) > 0 {
++		return errEmptyMACsWithMACs
++	}
++	return nil
++}
++
+ // buildDataSignedForAuth returns the data that is signed in order to prove
+ // possession of a private key. See RFC 4252, section 7. algo is the advertised
+ // algorithm, and may be a certificate type.
+diff --git a/ssh/handshake.go b/ssh/handshake.go
+index 711a7f7..5cf41f0 100644
+--- a/ssh/handshake.go
++++ b/ssh/handshake.go
+@@ -13,6 +13,7 @@ import (
+ 	"slices"
+ 	"strings"
+ 	"sync"
++	"time"
+ )
+ 
+ // debugHandshake, if set, prints messages sent and received.  Key
+@@ -100,6 +101,11 @@ type handshakeTransport struct {
+ 	// message.
+ 	requestKex chan struct{}
+ 
++	// rekeyTimer, owned by kexLoop, requests a kex once config.RekeyInterval
++	// has passed since the last kex completed. It is nil while RekeyInterval
++	// is not positive or before the first kex completes.
++	rekeyTimer *time.Timer
++
+ 	// If the other side requests or confirms a kex, its kexInit
+ 	// packet is sent here for the write loop to find it.
+ 	startKex    chan *pendingKex
+@@ -344,6 +350,9 @@ write:
+ 		// channel on the pendingKex request.
+ 
+ 		err := t.enterKeyExchange(request.otherInit)
++		if err == nil {
++			t.restartRekeyTimer()
++		}
+ 
+ 		t.mu.Lock()
+ 		t.writeError = err
+@@ -387,6 +396,10 @@ write:
+ 		t.mu.Unlock()
+ 	}
+ 
++	if t.rekeyTimer != nil {
++		t.rekeyTimer.Stop()
++	}
++
+ 	// Unblock reader.
+ 	t.conn.Close()
+ 
+@@ -400,6 +413,20 @@ write:
+ 	close(t.kexLoopDone)
+ }
+ 
++// restartRekeyTimer, called by kexLoop when a kex completes, arranges for a kex
++// to be requested once config.RekeyInterval has passed; it does nothing while
++// RekeyInterval is not positive.
++func (t *handshakeTransport) restartRekeyTimer() {
++	if t.config.RekeyInterval <= 0 {
++		return
++	}
++	if t.rekeyTimer == nil {
++		t.rekeyTimer = time.AfterFunc(t.config.RekeyInterval, t.requestKeyExchange)
++		return
++	}
++	t.rekeyTimer.Reset(t.config.RekeyInterval)
++}
++
+ // The protocol uses uint32 for packet counters, so we can't let them
+ // reach 1<<32.  We will actually read and write more packets than
+ // this, though: the other side may send more packets, and after we
+@@ -727,7 +754,11 @@ func (t *handshakeTransport) enterKeyExchange(otherInitPacket []byte) error {
+ 	}
+ 	result.SessionID = t.sessionID
+ 
+-	if err := t.conn.prepareKeyChange(t.algorithms, result); err != nil {
++	// prepareKeyChange derives both directions' keys from K; K is then
++	// overwritten with zeros whether or not it succeeded.
++	err = t.conn.prepareKeyChange(t.algorithms, result)
++	clear(result.K)
++	if err != nil {
+ 		return err
+ 	}
+ 	if err = t.conn.writePacket([]byte{msgNewKeys}); err != nil {
+@@ -823,11 +854,18 @@ func (t *handshakeTransport) server(kex kexAlgorithm, magics *handshakeMagics) (
+ 	return r, err
+ }
+ 
+-func (t *handshakeTransport) client(kex kexAlgorithm, magics *handshakeMagics) (*kexResult, error) {
++func (t *handshakeTransport) client(kex kexAlgorithm, magics *handshakeMagics) (_ *kexResult, err error) {
+ 	result, err := kex.Client(t.conn, t.config.Rand, magics)
+ 	if err != nil {
+ 		return nil, err
+ 	}
++	// The exchange's K is overwritten with zeros when the host key is refused.
++	K := result.K
++	defer func() {
++		if err != nil {
++			clear(K)
++		}
++	}()
+ 
+ 	hostKey, err := ParsePublicKey(result.HostKey)
+ 	if err != nil {
+diff --git a/ssh/kex.go b/ssh/kex.go
+index 91b771c..3da8be4 100644
+--- a/ssh/kex.go
++++ b/ssh/kex.go
+@@ -407,6 +407,7 @@ func init() {
+ 	// mlkem768x25519-sha256 we'll work with fips140=on but not fips140=only
+ 	// until Go 1.26.
+ 	kexAlgoMap[KeyExchangeMLKEM768X25519] = &mlkem768WithCurve25519sha256{}
++	kexAlgoMap[KeyExchangeMLKEM1024SHA384] = &mlkem1024sha384{}
+ 	kexAlgoMap[KeyExchangeECDHP521] = &ecdh{elliptic.P521()}
+ 	kexAlgoMap[KeyExchangeECDHP384] = &ecdh{elliptic.P384()}
+ 	kexAlgoMap[KeyExchangeECDHP256] = &ecdh{elliptic.P256()}
+diff --git b/ssh/kexsecret_linux_test.go b/ssh/kexsecret_linux_test.go
+new file mode 100644
+index 0000000..e0674db
+--- /dev/null
++++ b/ssh/kexsecret_linux_test.go
+@@ -0,0 +1,180 @@
++// Copyright 2026 The Go Authors. All rights reserved.
++// Use of this source code is governed by a BSD-style
++// license that can be found in the LICENSE file.
++
++//go:build linux
++
++package ssh
++
++import (
++	"bufio"
++	"crypto/mlkem"
++	"crypto/rand"
++	"errors"
++	"os"
++	"runtime"
++	"runtime/debug"
++	"strconv"
++	"strings"
++	"syscall"
++	"testing"
++	"unsafe"
++)
++
++// kexOneShotConn hands Server one key exchange init packet and records the
++// one reply it writes; with failWrite set that write returns an error.
++type kexOneShotConn struct {
++	in        []byte
++	written   []byte
++	failWrite bool
++}
++
++func (c *kexOneShotConn) readPacket() ([]byte, error) { return c.in, nil }
++
++func (c *kexOneShotConn) writePacket(p []byte) error {
++	c.written = append([]byte(nil), p...)
++	if c.failWrite {
++		return errors.New("the peer is gone")
++	}
++	return nil
++}
++
++func (c *kexOneShotConn) Close() error { return nil }
++
++// maskedK is the shared secret K of one Server call, held as needle, K XORed
++// with mask, so the test itself holds no copy of K.
++type maskedK struct{ mask, needle []byte }
++
++// serverOnce runs mlkem1024sha384.Server against a client key it generates and
++// returns that run's K masked, learned by decapsulating the ciphertext of the
++// reply Server wrote, with Server's result and error.
++func serverOnce(t *testing.T, failWrite bool) (maskedK, *kexResult, error) {
++	t.Helper()
++	dk, err := mlkem.GenerateKey1024()
++	if err != nil {
++		t.Fatal(err)
++	}
++	c := &kexOneShotConn{in: Marshal(&kexECDHInitMsg{ClientPubKey: dk.EncapsulationKey().Bytes()}), failWrite: failWrite}
++	signer := testSigners["ecdsa"].(AlgorithmSigner)
++	magics := &handshakeMagics{clientVersion: []byte("SSH-2.0-c"), serverVersion: []byte("SSH-2.0-s"), clientKexInit: []byte{msgKexInit}, serverKexInit: []byte{msgKexInit}}
++	res, serr := (&mlkem1024sha384{}).Server(c, rand.Reader, magics, signer, signer.PublicKey().Type())
++	var reply kexECDHReplyMsg
++	if err := Unmarshal(c.written, &reply); err != nil {
++		t.Fatalf("unmarshal the reply Server wrote: %v", err)
++	}
++	kPQ, err := dk.Decapsulate(reply.EphemeralPubKey)
++	if err != nil {
++		t.Fatal(err)
++	}
++	m := maskedK{mask: make([]byte, 4+len(kPQ)), needle: make([]byte, 4+len(kPQ))}
++	if _, err := rand.Read(m.mask); err != nil {
++		t.Fatal(err)
++	}
++	k := append([]byte{0, 0, 0, byte(len(kPQ))}, kPQ...)
++	for i := range m.needle {
++		m.needle[i] = k[i] ^ m.mask[i]
++	}
++	clear(k)
++	clear(kPQ)
++	return m, res, serr
++}
++
++// heldAt returns every address in this process's writable mappings that holds
++// K, read through /proc/self/mem into buf, whose own mapping is not read.
++func (m maskedK) heldAt(t *testing.T, buf []byte) []uintptr {
++	t.Helper()
++	maps, err := os.ReadFile("/proc/self/maps")
++	if err != nil {
++		t.Fatal(err)
++	}
++	mem, err := os.Open("/proc/self/mem")
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer mem.Close()
++	bufAt := uint64(uintptr(unsafe.Pointer(&buf[0])))
++	var found []uintptr
++	n := len(m.needle)
++	sc := bufio.NewScanner(strings.NewReader(string(maps)))
++	for sc.Scan() {
++		f := strings.Fields(sc.Text())
++		if len(f) < 2 || !strings.HasPrefix(f[1], "rw") {
++			continue
++		}
++		bounds := strings.SplitN(f[0], "-", 2)
++		lo, _ := strconv.ParseUint(bounds[0], 16, 64)
++		hi, _ := strconv.ParseUint(bounds[1], 16, 64)
++		if bufAt >= lo && bufAt < hi {
++			continue
++		}
++		for at := lo; at < hi; {
++			want := min(uint64(len(buf)), hi-at)
++			got, err := syscall.Pread(int(mem.Fd()), buf[:want], int64(at))
++			if err != nil || got <= 0 {
++				at += 4096
++				continue
++			}
++			b := buf[:got]
++		scan:
++			for i := range len(b) - n + 1 {
++				for j := range n {
++					if b[i+j]^m.mask[j] != m.needle[j] {
++						continue scan
++					}
++				}
++				found = append(found, uintptr(at)+uintptr(i))
++			}
++			if got <= n {
++				at += uint64(got)
++			} else {
++				at += uint64(got - n + 1)
++			}
++		}
++	}
++	return found
++}
++
++// TestOnLinuxTheServerClearsTheSharedSecretWhenItsReplyCannotBeSent: with the
++// collector off, a Server whose reply write fails leaves fewer copies of its K
++// in this process's writable memory than a Server whose exchange succeeds, in
++// each of 10 pairs of runs. The succeeded run's copies include the K of the
++// result it returned, found at that result's own address: the scan's known
++// positive and the copy the failed run must not leave.
++func TestOnLinuxTheServerClearsTheSharedSecretWhenItsReplyCannotBeSent(t *testing.T) {
++	buf, err := syscall.Mmap(-1, 0, 1<<20, syscall.PROT_READ|syscall.PROT_WRITE, syscall.MAP_ANON|syscall.MAP_PRIVATE)
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer syscall.Munmap(buf)
++	defer debug.SetGCPercent(debug.SetGCPercent(-1))
++	const trials = 10
++	for trial := range trials {
++		failed, res, serr := serverOnce(t, true)
++		if serr == nil {
++			t.Fatal("Server returned no error when its reply write failed")
++		}
++		if res != nil {
++			t.Fatal("Server returned a result when its reply write failed")
++		}
++		left := len(failed.heldAt(t, buf))
++
++		succeeded, res, serr := serverOnce(t, false)
++		if serr != nil {
++			t.Fatalf("Server: %v", serr)
++		}
++		hits := succeeded.heldAt(t, buf)
++		at := uintptr(unsafe.Pointer(&res.K[0]))
++		var atResult bool
++		for _, a := range hits {
++			atResult = atResult || a == at
++		}
++		runtime.KeepAlive(res)
++		t.Logf("trial %d: the failed Server left %d copies of its K, the succeeded Server %d", trial, left, len(hits))
++		if !atResult {
++			t.Fatalf("CONTROL: the scan did not find the succeeded Server's K at its result's own address in trial %d", trial)
++		}
++		if left >= len(hits) {
++			t.Errorf("trial %d: the Server whose reply write failed left %d copies of its K, not fewer than the %d a succeeded Server leaves with its result's K", trial, left, len(hits))
++		}
++	}
++}
+diff --git b/ssh/kexsecret_test.go b/ssh/kexsecret_test.go
+new file mode 100644
+index 0000000..2d569b3
+--- /dev/null
++++ b/ssh/kexsecret_test.go
+@@ -0,0 +1,182 @@
++// Copyright 2026 The Go Authors. All rights reserved.
++// Use of this source code is governed by a BSD-style
++// license that can be found in the LICENSE file.
++
++package ssh
++
++import (
++	"crypto/rand"
++	"errors"
++	"io"
++	"net"
++	"sync"
++	"testing"
++	"time"
++)
++
++// recordedKexName is a key exchange this file registers: mlkem1024-sha384,
++// with the result each end's exchange returns kept in kexResults.
++const recordedKexName = "mlkem1024-sha384-recorded@golang.org"
++
++type recordedKex struct{ mlkem1024sha384 }
++
++// kexResults holds every result the recorded key exchange returned, by end.
++var kexResults struct {
++	sync.Mutex
++	client, server []*kexResult
++}
++
++func init() { kexAlgoMap[recordedKexName] = &recordedKex{} }
++
++func (k *recordedKex) Client(c packetConn, rand io.Reader, magics *handshakeMagics) (*kexResult, error) {
++	r, err := k.mlkem1024sha384.Client(c, rand, magics)
++	if r != nil {
++		kexResults.Lock()
++		kexResults.client = append(kexResults.client, r)
++		kexResults.Unlock()
++	}
++	return r, err
++}
++
++func (k *recordedKex) Server(c packetConn, rand io.Reader, magics *handshakeMagics, priv AlgorithmSigner, algo string) (*kexResult, error) {
++	r, err := k.mlkem1024sha384.Server(c, rand, magics, priv, algo)
++	if r != nil {
++		kexResults.Lock()
++		kexResults.server = append(kexResults.server, r)
++		kexResults.Unlock()
++	}
++	return r, err
++}
++
++// takeKexResults returns the results recorded since the last call and forgets
++// them.
++func takeKexResults() (client, server []*kexResult) {
++	kexResults.Lock()
++	defer kexResults.Unlock()
++	client, server = kexResults.client, kexResults.server
++	kexResults.client, kexResults.server = nil, nil
++	return client, server
++}
++
++// failingPrepare is a transport whose prepareKeyChange fails.
++type failingPrepare struct{ keyingTransport }
++
++var errPrepareRefused = errors.New("prepareKeyChange refused by the test")
++
++func (failingPrepare) prepareKeyChange(*NegotiatedAlgorithms, *kexResult) error {
++	return errPrepareRefused
++}
++
++// recordedKexPair runs the first key exchange between a client configured by
++// cc and a server, both restricted to the recorded key exchange, over a
++// loopback TCP connection, and returns each end's waitSession error. When
++// failServerPrepare is set the server's prepareKeyChange fails.
++func recordedKexPair(t *testing.T, cc *ClientConfig, failServerPrepare bool) (clientErr, serverErr error) {
++	t.Helper()
++	takeKexResults()
++	a, b, err := netPipe()
++	if err != nil {
++		t.Fatalf("netPipe: %v", err)
++	}
++	var trC, trS keyingTransport = newTransport(a, rand.Reader, true), newTransport(b, rand.Reader, false)
++	if failServerPrepare {
++		trS = failingPrepare{trS}
++	}
++	cc.KeyExchanges = []string{recordedKexName}
++	cc.SetDefaults()
++	v := []byte("version")
++	client := newClientTransport(trC, v, v, cc, "addr", a.RemoteAddr())
++	sc := &ServerConfig{Config: Config{KeyExchanges: []string{recordedKexName}}}
++	sc.AddHostKey(testSigners["ecdsa"])
++	sc.SetDefaults()
++	server := newServerTransport(trS, v, v, sc)
++	serverErr = server.waitSession()
++	clientErr = client.waitSession()
++	_ = client.Close()
++	_ = server.Close()
++	return clientErr, serverErr
++}
++
++// requireKCleared fails t unless results holds want results and each one's K
++// is non-empty and all zero bytes.
++func requireKCleared(t *testing.T, end string, results []*kexResult, want int) {
++	t.Helper()
++	if len(results) != want {
++		t.Fatalf("the %s's key exchange returned %d results, want %d", end, len(results), want)
++	}
++	for i, r := range results {
++		if len(r.K) == 0 {
++			t.Fatalf("the %s's result %d holds no K", end, i)
++		}
++		if !allZero(r.K) {
++			t.Errorf("the %s's shared secret K of exchange %d is still readable after the key exchange ended", end, i)
++		}
++	}
++}
++
++func TestTheSharedSecretIsClearedOnceTheKeysAreDerived(t *testing.T) {
++	clientErr, serverErr := recordedKexPair(t, &ClientConfig{HostKeyCallback: InsecureIgnoreHostKey()}, false)
++	if clientErr != nil {
++		t.Fatalf("client handshake: %v", clientErr)
++	}
++	if serverErr != nil {
++		t.Fatalf("server handshake: %v", serverErr)
++	}
++	client, server := takeKexResults()
++	requireKCleared(t, "client", client, 1)
++	requireKCleared(t, "server", server, 1)
++}
++
++func TestTheSharedSecretIsClearedWhenTheHostKeyIsRefused(t *testing.T) {
++	refused := errors.New("host key refused by the test")
++	cc := &ClientConfig{HostKeyCallback: func(string, net.Addr, PublicKey) error { return refused }}
++	clientErr, _ := recordedKexPair(t, cc, false)
++	if !errors.Is(clientErr, refused) {
++		t.Fatalf("client handshake error = %v, want the host key callback's refusal", clientErr)
++	}
++	client, _ := takeKexResults()
++	requireKCleared(t, "client", client, 1)
++}
++
++func TestTheSharedSecretIsClearedWhenTheKeyChangeFails(t *testing.T) {
++	_, serverErr := recordedKexPair(t, &ClientConfig{HostKeyCallback: InsecureIgnoreHostKey()}, true)
++	if !errors.Is(serverErr, errPrepareRefused) {
++		t.Fatalf("server handshake error = %v, want prepareKeyChange's refusal", serverErr)
++	}
++	_, server := takeKexResults()
++	requireKCleared(t, "server", server, 1)
++}
++
++func TestAConnectionReKeysOnceRekeyIntervalHasPassed(t *testing.T) {
++	checker := &syncChecker{called: make(chan int, 10)}
++	clientConf := &ClientConfig{HostKeyCallback: checker.Check}
++	clientConf.RekeyInterval = 50 * time.Millisecond
++	trC, trS, err := handshakePair(clientConf, "addr", false)
++	if err != nil {
++		t.Fatalf("handshakePair: %v", err)
++	}
++	defer trC.Close()
++	defer trS.Close()
++
++	// The client checks the host key once per key exchange: the first, then one
++	// per RekeyInterval with no packet written in between.
++	deadline := time.After(10 * time.Second)
++	for exchanges := range 3 {
++		select {
++		case <-checker.called:
++		case <-deadline:
++			t.Fatalf("%d key exchanges in 10s with a RekeyInterval of 50ms and no traffic, want 3", exchanges)
++		}
++	}
++	p := []byte{msgRequestSuccess, 1}
++	if err := trC.writePacket(p); err != nil {
++		t.Fatalf("writePacket after the timed key exchanges: %v", err)
++	}
++	got, err := trS.readPacket()
++	if err != nil {
++		t.Fatalf("server read after the timed key exchanges: %v", err)
++	}
++	if got[0] != msgRequestSuccess {
++		t.Fatalf("server read %v after the timed key exchanges, want the client's packet", got)
++	}
++}
+diff --git b/ssh/mldsa_zero.go b/ssh/mldsa_zero.go
+new file mode 100644
+index 0000000..3a5ab1e
+--- /dev/null
++++ b/ssh/mldsa_zero.go
+@@ -0,0 +1,32 @@
++// Copyright 2026 The Go Authors. All rights reserved.
++// Use of this source code is governed by a BSD-style
++// license that can be found in the LICENSE file.
++
++//go:build go1.27
++
++package ssh
++
++import (
++	"crypto/mldsa"
++	"errors"
++	"reflect"
++	"unsafe"
++)
++
++// errMLDSAPrivateKeyLayout is returned by ZeroMLDSAPrivateKey when the key is
++// nil or mldsa.PrivateKey holds a pointer.
++var errMLDSAPrivateKeyLayout = errors.New("ssh: mldsa.PrivateKey is not a pointer-free value, so it cannot be cleared")
++
++// ZeroMLDSAPrivateKey overwrites sk with zeros across the whole size of
++// mldsa.PrivateKey, seed and expanded values included. A Signer built from sk
++// holds the same pointer, so it signs nothing afterwards. It writes nothing and
++// returns an error when sk is nil or mldsa.PrivateKey holds a pointer, slice,
++// map, string, interface, channel or function.
++func ZeroMLDSAPrivateKey(sk *mldsa.PrivateKey) error {
++	t := reflect.TypeFor[mldsa.PrivateKey]()
++	if sk == nil || !pointerFree(t) {
++		return errMLDSAPrivateKeyLayout
++	}
++	clear(unsafe.Slice((*byte)(unsafe.Pointer(sk)), t.Size()))
++	return nil
++}
+diff --git b/ssh/mldsa_zero_test.go b/ssh/mldsa_zero_test.go
+new file mode 100644
+index 0000000..e44b8bd
+--- /dev/null
++++ b/ssh/mldsa_zero_test.go
+@@ -0,0 +1,53 @@
++// Copyright 2026 The Go Authors. All rights reserved.
++// Use of this source code is governed by a BSD-style
++// license that can be found in the LICENSE file.
++
++//go:build go1.27
++
++package ssh
++
++import (
++	"crypto"
++	"crypto/mldsa"
++	"crypto/rand"
++	"errors"
++	"reflect"
++	"testing"
++)
++
++func TestZeroMLDSAPrivateKeyClearsTheKeyAndItsSigner(t *testing.T) {
++	sk, err := mldsa.GenerateKey(mldsa.MLDSA87())
++	if err != nil {
++		t.Fatal(err)
++	}
++	signer, err := NewSignerFromKey(sk)
++	if err != nil {
++		t.Fatal(err)
++	}
++	if _, err := signer.Sign(rand.Reader, []byte("before")); err != nil {
++		t.Fatalf("the signer signs nothing before the key is zeroed: %v", err)
++	}
++
++	if err := ZeroMLDSAPrivateKey(sk); err != nil {
++		t.Fatalf("ZeroMLDSAPrivateKey: %v", err)
++	}
++	if got := sk.Bytes(); !allZero(got) || len(got) != mldsa.PrivateKeySize {
++		t.Errorf("the key's seed after ZeroMLDSAPrivateKey is not %d zero bytes", mldsa.PrivateKeySize)
++	}
++	if _, err := sk.Sign(rand.Reader, []byte("after"), crypto.Hash(0)); err == nil {
++		t.Error("the zeroed key still signs")
++	}
++	if _, err := signer.Sign(rand.Reader, []byte("after")); err == nil {
++		t.Error("the Signer built from the zeroed key still signs")
++	}
++	if err := ZeroMLDSAPrivateKey(nil); !errors.Is(err, errMLDSAPrivateKeyLayout) {
++		t.Errorf("ZeroMLDSAPrivateKey(nil) = %v, want errMLDSAPrivateKeyLayout", err)
++	}
++}
++
++func TestTheMLDSAPrivateKeyIsAPointerFreeValue(t *testing.T) {
++	typ := reflect.TypeFor[mldsa.PrivateKey]()
++	if p := holdsForbidden(typ, typ.String()); p != "" {
++		t.Fatalf("%v holds %s, which zeroing its bytes would corrupt or miss", typ, p)
++	}
++}
+diff --git b/ssh/mlkem1024.go b/ssh/mlkem1024.go
+new file mode 100644
+index 0000000..9d4f4a0
+--- /dev/null
++++ b/ssh/mlkem1024.go
+@@ -0,0 +1,239 @@
++// Copyright 2026 The Go Authors. All rights reserved.
++// Use of this source code is governed by a BSD-style
++// license that can be found in the LICENSE file.
++
++package ssh
++
++import (
++	"crypto"
++	"crypto/mlkem"
++	"crypto/sha512"
++	"errors"
++	"fmt"
++	"io"
++	"reflect"
++	"unsafe"
++)
++
++// disconnectKeyExchangeFailed is SSH_DISCONNECT_KEY_EXCHANGE_FAILED of RFC 4250,
++// Section 4.2.2.
++const disconnectKeyExchangeFailed = 3
++
++// mlkem1024sha384 implements the mlkem1024-sha384 key exchange method of
++// draft-becker-cnsa2-ssh-profile-07, Appendix A.1: the client sends its
++// ML-KEM-1024 encapsulation key in SSH_MSG_KEX_KEM_INIT (30), the server
++// answers SSH_MSG_KEX_KEM_REPLY (31) with its host key, the ML-KEM-1024
++// ciphertext and the signature of H, and the exchange hash H is SHA-384 over
++// V_C, V_S, I_C, I_S, K_S, C_INIT, S_REPLY and K_PQ. The two messages have the
++// layout of SSH_MSG_KEX_ECDH_INIT and SSH_MSG_KEX_ECDH_REPLY.
++//
++// K_PQ enters H and the key derivation as an SSH string.
++//
++// The client generates a new decapsulation key for every exchange with
++// mlkem.GenerateKey1024, which samples its randomness inside crypto/mlkem; the
++// reader passed to Client is not read. mlkem1024Client runs the exchange and
++// overwrites the decapsulation key with zeros before it returns. Each end takes
++// K from mlkem1024SharedSecret, which clears that end's copy of K_PQ.
++type mlkem1024sha384 struct{}
++
++func (kex *mlkem1024sha384) Client(c packetConn, _ io.Reader, magics *handshakeMagics) (*kexResult, error) {
++	dk, err := mlkem.GenerateKey1024()
++	if err != nil {
++		return nil, err
++	}
++	return mlkem1024Client(c, dk, magics)
++}
++
++// mlkem1024Client runs the client's side of the exchange with dk and
++// overwrites dk with zeros before it returns, whether the exchange succeeded or
++// failed. K is taken from mlkem1024SharedSecret and overwritten with zeros when
++// it returns an error.
++func mlkem1024Client(c packetConn, dk *mlkem.DecapsulationKey1024, magics *handshakeMagics) (result *kexResult, err error) {
++	kPQ, cInit, reply, err := mlkem1024ClientExchange(c, dk)
++	var K []byte
++	if err == nil {
++		K = mlkem1024SharedSecret(kPQ)
++	}
++	defer func() {
++		if err != nil {
++			clear(K)
++		}
++	}()
++	if zerr := zeroDecapsulationKey(dk); zerr != nil {
++		return nil, zerr
++	}
++	if err != nil {
++		return nil, err
++	}
++
++	h := sha512.New384()
++	magics.write(h)
++	writeString(h, reply.HostKey)
++	writeString(h, cInit)
++	writeString(h, reply.EphemeralPubKey)
++	h.Write(K)
++
++	return &kexResult{
++		H:         h.Sum(nil),
++		K:         K,
++		HostKey:   reply.HostKey,
++		Signature: reply.Signature,
++		Hash:      crypto.SHA384,
++	}, nil
++}
++
++// mlkem1024SharedSecret returns kPQ encoded as an SSH string, the form K takes
++// in H and in the key derivation, and overwrites kPQ with zeros.
++func mlkem1024SharedSecret(kPQ []byte) []byte {
++	K := make([]byte, stringLength(len(kPQ)))
++	marshalString(K, kPQ)
++	clear(kPQ)
++	return K
++}
++
++// errMLKEM1024CiphertextLength is returned by the client when the server's
++// reply carries a ciphertext that is not mlkem.CiphertextSize1024 bytes.
++var errMLKEM1024CiphertextLength = errors.New("ssh: peer's mlkem1024 ciphertext has wrong length")
++
++// mlkem1024ClientExchange sends dk's encapsulation key, reads the server's
++// reply and decapsulates its ciphertext with dk, returning K_PQ, the
++// encapsulation key bytes sent and the reply. A ciphertext of the wrong length
++// or one decapsulation refuses is answered with a disconnect message carrying
++// the key-exchange-failed reason before the error is returned.
++func mlkem1024ClientExchange(c packetConn, dk *mlkem.DecapsulationKey1024) (kPQ, cInit []byte, reply kexECDHReplyMsg, err error) {
++	cInit = dk.EncapsulationKey().Bytes()
++	if err = c.writePacket(Marshal(&kexECDHInitMsg{cInit})); err != nil {
++		return nil, nil, reply, err
++	}
++	packet, err := c.readPacket()
++	if err != nil {
++		return nil, nil, reply, err
++	}
++	if err = Unmarshal(packet, &reply); err != nil {
++		return nil, nil, reply, err
++	}
++	if len(reply.EphemeralPubKey) != mlkem.CiphertextSize1024 {
++		return nil, nil, reply, mlkem1024Abort(c, errMLKEM1024CiphertextLength)
++	}
++	kPQ, err = dk.Decapsulate(reply.EphemeralPubKey)
++	if err != nil {
++		return nil, nil, reply, mlkem1024Abort(c, fmt.Errorf("ssh: peer's mlkem1024 ciphertext is not valid: %w", err))
++	}
++	return kPQ, cInit, reply, nil
++}
++
++// mlkem1024Abort writes a disconnect message with the key-exchange-failed
++// reason and the text of cause, and returns cause, joined with the write's
++// error when the write fails.
++func mlkem1024Abort(c packetConn, cause error) error {
++	msg := &disconnectMsg{Reason: disconnectKeyExchangeFailed, Message: cause.Error()}
++	if werr := c.writePacket(Marshal(msg)); werr != nil {
++		return errors.Join(cause, fmt.Errorf("ssh: send disconnect: %w", werr))
++	}
++	return cause
++}
++
++// Server runs the server's side of the exchange. K is taken from
++// mlkem1024SharedSecret and overwritten with zeros when Server returns an error.
++func (kex *mlkem1024sha384) Server(c packetConn, rand io.Reader, magics *handshakeMagics, priv AlgorithmSigner, algo string) (result *kexResult, err error) {
++	packet, err := c.readPacket()
++	if err != nil {
++		return nil, err
++	}
++	var kexInit kexECDHInitMsg
++	if err = Unmarshal(packet, &kexInit); err != nil {
++		return nil, err
++	}
++	if len(kexInit.ClientPubKey) != mlkem.EncapsulationKeySize1024 {
++		return nil, errors.New("ssh: peer's mlkem1024 encapsulation key has wrong length")
++	}
++	ek, err := mlkem.NewEncapsulationKey1024(kexInit.ClientPubKey)
++	if err != nil {
++		return nil, fmt.Errorf("ssh: peer's mlkem1024 encapsulation key is not valid: %w", err)
++	}
++	kPQ, ciphertext := ek.Encapsulate()
++	K := mlkem1024SharedSecret(kPQ)
++	defer func() {
++		if err != nil {
++			clear(K)
++		}
++	}()
++
++	hostKeyBytes := priv.PublicKey().Marshal()
++
++	h := sha512.New384()
++	magics.write(h)
++	writeString(h, hostKeyBytes)
++	writeString(h, kexInit.ClientPubKey)
++	writeString(h, ciphertext)
++	h.Write(K)
++
++	H := h.Sum(nil)
++
++	sig, err := signAndMarshal(priv, rand, H, algo)
++	if err != nil {
++		return nil, err
++	}
++
++	reply := kexECDHReplyMsg{
++		EphemeralPubKey: ciphertext,
++		HostKey:         hostKeyBytes,
++		Signature:       sig,
++	}
++	if err := c.writePacket(Marshal(&reply)); err != nil {
++		return nil, err
++	}
++	return &kexResult{
++		H:         H,
++		K:         K,
++		HostKey:   hostKeyBytes,
++		Signature: sig,
++		Hash:      crypto.SHA384,
++	}, nil
++}
++
++// errDecapsulationKeyLayout is returned by zeroDecapsulationKey when
++// mlkem.DecapsulationKey1024 is not one pointer to a value that holds no
++// pointer.
++var errDecapsulationKeyLayout = errors.New("ssh: mlkem.DecapsulationKey1024 is not one pointer to a pointer-free value, so its private key cannot be cleared")
++
++// zeroDecapsulationKey overwrites the value dk's one pointer field points to
++// with zeros, across the whole size of that value's type. It writes nothing
++// and returns errDecapsulationKeyLayout when dk's type is not a struct of
++// exactly one pointer field whose pointee type holds no pointer, slice, map,
++// string, interface, channel or function, or when that pointer is nil.
++func zeroDecapsulationKey(dk *mlkem.DecapsulationKey1024) error {
++	v := reflect.ValueOf(dk).Elem()
++	if v.Kind() != reflect.Struct || v.NumField() != 1 {
++		return errDecapsulationKeyLayout
++	}
++	f := v.Field(0)
++	if f.Kind() != reflect.Pointer || f.IsNil() || !pointerFree(f.Type().Elem()) {
++		return errDecapsulationKeyLayout
++	}
++	clear(unsafe.Slice((*byte)(f.UnsafePointer()), f.Type().Elem().Size()))
++	return nil
++}
++
++// pointerFree reports whether a value of type t holds only booleans, numbers
++// and arrays and structs of them.
++func pointerFree(t reflect.Type) bool {
++	switch t.Kind() {
++	case reflect.Bool,
++		reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64,
++		reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64, reflect.Uintptr,
++		reflect.Float32, reflect.Float64, reflect.Complex64, reflect.Complex128:
++		return true
++	case reflect.Array:
++		return pointerFree(t.Elem())
++	case reflect.Struct:
++		for f := range t.Fields() {
++			if !pointerFree(f.Type) {
++				return false
++			}
++		}
++		return true
++	default:
++		return false
++	}
++}
+diff --git b/ssh/mlkem1024_test.go b/ssh/mlkem1024_test.go
+new file mode 100644
+index 0000000..c73deeb
+--- /dev/null
++++ b/ssh/mlkem1024_test.go
+@@ -0,0 +1,439 @@
++// Copyright 2026 The Go Authors. All rights reserved.
++// Use of this source code is governed by a BSD-style
++// license that can be found in the LICENSE file.
++
++package ssh
++
++import (
++	"bytes"
++	"crypto/mlkem"
++	"crypto/rand"
++	"encoding/binary"
++	"errors"
++	"net"
++	"reflect"
++	"sync"
++	"testing"
++)
++
++// mlkem1024Ends is the outcome of one handshake between a client and a server
++// over a loopback TCP connection.
++type mlkem1024Ends struct {
++	client, server       endAlgorithms
++	clientErr, serverErr error
++	// clientWrote and serverWrote are the bytes each end wrote, from its
++	// version line on.
++	clientWrote, serverWrote *bytes.Buffer
++}
++
++// endAlgorithms is what one end of a connection negotiated: the key
++// exchange, and the cipher and MAC it reads with and writes with.
++type endAlgorithms struct {
++	kex     string
++	ciphers [2]string
++	macs    [2]string
++}
++
++// writeRecorder copies every byte written to the connection into wrote.
++type writeRecorder struct {
++	net.Conn
++	mu    sync.Mutex
++	wrote *bytes.Buffer
++}
++
++func (w *writeRecorder) Write(p []byte) (int, error) {
++	w.mu.Lock()
++	w.wrote.Write(p)
++	w.mu.Unlock()
++	return w.Conn.Write(p)
++}
++
++// handshakeMLKEM1024 runs one handshake between clientConf and serverConf over
++// a loopback TCP connection and returns what each end negotiated or the error
++// each returned.
++func handshakeMLKEM1024(t *testing.T, clientConf Config, serverConf Config) mlkem1024Ends {
++	t.Helper()
++	c, s, err := netPipe()
++	if err != nil {
++		t.Fatalf("netPipe: %v", err)
++	}
++	ends := mlkem1024Ends{clientWrote: &bytes.Buffer{}, serverWrote: &bytes.Buffer{}}
++	cw := &writeRecorder{Conn: c, wrote: ends.clientWrote}
++	sw := &writeRecorder{Conn: s, wrote: ends.serverWrote}
++
++	sc := &ServerConfig{Config: serverConf, NoClientAuth: true}
++	sc.AddHostKey(testSigners["ecdsa"])
++	cc := &ClientConfig{Config: clientConf, User: "u", HostKeyCallback: InsecureIgnoreHostKey()}
++
++	var wg sync.WaitGroup
++	wg.Go(func() {
++		conn, chans, reqs, err := NewServerConn(sw, sc)
++		ends.serverErr = err
++		if err != nil {
++			return
++		}
++		ends.server = negotiatedOf(conn.Conn)
++		go DiscardRequests(reqs)
++		go func() {
++			for nc := range chans {
++				_ = nc.Reject(Prohibited, "none")
++			}
++		}()
++		_ = conn.Wait()
++	})
++	conn, chans, reqs, err := NewClientConn(cw, "loopback", cc)
++	ends.clientErr = err
++	if err != nil {
++		_ = c.Close()
++		_ = s.Close()
++		wg.Wait()
++		return ends
++	}
++	ends.client = negotiatedOf(conn)
++	_ = NewClient(conn, chans, reqs).Close()
++	wg.Wait()
++	return ends
++}
++
++func negotiatedOf(c Conn) endAlgorithms {
++	a := c.(AlgorithmsConnMetadata).Algorithms()
++	return endAlgorithms{
++		kex:     a.KeyExchange,
++		ciphers: [2]string{a.Read.Cipher, a.Write.Cipher},
++		macs:    [2]string{a.Read.MAC, a.Write.MAC},
++	}
++}
++
++// firstKexInit parses the first binary packet in wrote, which starts with the
++// version line, as a KEXINIT.
++func firstKexInit(t *testing.T, wrote []byte) kexInitMsg {
++	t.Helper()
++	i := bytes.Index(wrote, []byte("\r\n"))
++	if i < 0 {
++		t.Fatalf("no version line in %d written bytes", len(wrote))
++	}
++	rest := wrote[i+2:]
++	if len(rest) < 5 {
++		t.Fatalf("no binary packet after the version line")
++	}
++	length := binary.BigEndian.Uint32(rest)
++	padding := uint32(rest[4])
++	if uint32(len(rest)) < 4+length || length < padding+1 {
++		t.Fatalf("binary packet of length %d does not fit %d bytes", length, len(rest))
++	}
++	var msg kexInitMsg
++	if err := Unmarshal(rest[5:4+length-padding], &msg); err != nil {
++		t.Fatalf("first packet is not a KEXINIT: %v", err)
++	}
++	return msg
++}
++
++func TestMLKEM1024SHA384Handshake(t *testing.T) {
++	profile := Config{KeyExchanges: []string{KeyExchangeMLKEM1024SHA384}}
++	ends := handshakeMLKEM1024(t, profile, profile)
++	if ends.clientErr != nil || ends.serverErr != nil {
++		t.Fatalf("handshake restricted to %s: client error %v, server error %v", KeyExchangeMLKEM1024SHA384, ends.clientErr, ends.serverErr)
++	}
++	for _, end := range []struct {
++		name string
++		alg  endAlgorithms
++	}{{"client", ends.client}, {"server", ends.server}} {
++		if got := end.alg.kex; got != KeyExchangeMLKEM1024SHA384 {
++			t.Errorf("%s negotiated key exchange %q, want %q", end.name, got, KeyExchangeMLKEM1024SHA384)
++		}
++	}
++}
++
++func TestMLKEM1024ClientDisconnectsOnACiphertextOfTheWrongLength(t *testing.T) {
++	client, server := memPipe()
++	defer client.Close()
++	defer server.Close()
++	var magics handshakeMagics
++	done := make(chan error, 1)
++	go func() {
++		_, err := kexAlgoMap[KeyExchangeMLKEM1024SHA384].Client(client, rand.Reader, &magics)
++		client.Close()
++		done <- err
++	}()
++
++	initPacket, err := server.readPacket()
++	if err != nil {
++		t.Fatalf("read the client's init: %v", err)
++	}
++	var init kexECDHInitMsg
++	if err := Unmarshal(initPacket, &init); err != nil {
++		t.Fatalf("the client's first packet is not the init: %v", err)
++	}
++	short := kexECDHReplyMsg{
++		HostKey:         testSigners["ecdsa"].PublicKey().Marshal(),
++		EphemeralPubKey: make([]byte, mlkem.CiphertextSize1024-1),
++		Signature:       []byte("unchecked"),
++	}
++	if err := server.writePacket(Marshal(&short)); err != nil {
++		t.Fatalf("write the short reply: %v", err)
++	}
++
++	next, err := server.readPacket()
++	if err != nil {
++		t.Fatalf("read what the client sent after the short reply: %v", err)
++	}
++	var disc disconnectMsg
++	if err := Unmarshal(next, &disc); err != nil {
++		t.Fatalf("the client's packet after the short reply is not a disconnect: %v", err)
++	}
++	if disc.Reason != disconnectKeyExchangeFailed {
++		t.Errorf("disconnect reason = %d, want %d (key exchange failed)", disc.Reason, disconnectKeyExchangeFailed)
++	}
++	clientErr := <-done
++	if !errors.Is(clientErr, errMLKEM1024CiphertextLength) {
++		t.Errorf("client error = %v, want errMLKEM1024CiphertextLength", clientErr)
++	}
++}
++
++func TestAnEmptyMACListIsSentAndAPeerWithAFullListStillConnects(t *testing.T) {
++	empty := Config{KeyExchanges: []string{KeyExchangeMLKEM1024SHA384}, Ciphers: []string{CipherAES256GCM}, EmptyMACs: true}
++	// full leaves Ciphers and MACs at the library defaults.
++	full := Config{KeyExchanges: []string{KeyExchangeMLKEM1024SHA384}}
++
++	both := handshakeMLKEM1024(t, empty, empty)
++	if both.clientErr != nil || both.serverErr != nil {
++		t.Fatalf("handshake with EmptyMACs on both ends: client error %v, server error %v", both.clientErr, both.serverErr)
++	}
++	for _, end := range []struct {
++		name  string
++		wrote []byte
++	}{{"client", both.clientWrote.Bytes()}, {"server", both.serverWrote.Bytes()}} {
++		ki := firstKexInit(t, end.wrote)
++		if len(ki.MACsClientServer) != 0 || len(ki.MACsServerClient) != 0 {
++			t.Errorf("%s KEXINIT MAC lists = %q and %q, want both empty", end.name, ki.MACsClientServer, ki.MACsServerClient)
++		}
++	}
++
++	for _, tc := range []struct {
++		name           string
++		client, server Config
++	}{
++		{"empty-list client, default server", empty, full},
++		{"default client, empty-list server", full, empty},
++	} {
++		t.Run(tc.name, func(t *testing.T) {
++			ends := handshakeMLKEM1024(t, tc.client, tc.server)
++			if ends.clientErr != nil || ends.serverErr != nil {
++				t.Fatalf("client error %v, server error %v", ends.clientErr, ends.serverErr)
++			}
++			for _, alg := range []endAlgorithms{ends.client, ends.server} {
++				if alg.ciphers != [2]string{CipherAES256GCM, CipherAES256GCM} || alg.macs != [2]string{} {
++					t.Errorf("negotiated ciphers %q and MACs %q, want %s both ways and no MAC", alg.ciphers, alg.macs, CipherAES256GCM)
++				}
++			}
++		})
++	}
++
++	both2 := empty
++	both2.MACs = []string{HMACSHA512ETM}
++	conflict := handshakeMLKEM1024(t, both2, full)
++	if !errors.Is(conflict.clientErr, errEmptyMACsWithMACs) {
++		t.Errorf("client with EmptyMACs and MACs: error %v, want errEmptyMACsWithMACs", conflict.clientErr)
++	}
++	conflict = handshakeMLKEM1024(t, full, both2)
++	if !errors.Is(conflict.serverErr, errEmptyMACsWithMACs) {
++		t.Errorf("server with EmptyMACs and MACs: error %v, want errEmptyMACsWithMACs", conflict.serverErr)
++	}
++
++	ctr := empty
++	ctr.Ciphers = []string{CipherAES256CTR}
++	noMAC := handshakeMLKEM1024(t, ctr, full)
++	neg, ok := errors.AsType[*AlgorithmNegotiationError](noMAC.clientErr)
++	if !ok || neg.What != "client to server MAC" {
++		t.Errorf("EmptyMACs with %s: client error %v, want an AlgorithmNegotiationError for the client to server MAC", CipherAES256CTR, noMAC.clientErr)
++	}
++}
++
++// fixedSeed is a non-zero ML-KEM seed.
++var fixedSeed = func() []byte {
++	s := make([]byte, mlkem.SeedSize)
++	for i := range s {
++		s[i] = byte(i + 1)
++	}
++	return s
++}()
++
++// countingReader hands out zero bytes and counts how many it handed out.
++type countingReader struct{ handed int }
++
++func (r *countingReader) Read(p []byte) (int, error) {
++	clear(p)
++	r.handed += len(p)
++	return len(p), nil
++}
++
++// mlkem1024Peer is the server side of one exchange: what it does after the
++// client's init.
++type mlkem1024Peer func(t *testing.T, s packetConn)
++
++// fullPeer answers as the library's server does.
++func fullPeer(t *testing.T, s packetConn) {
++	t.Helper()
++	var magics handshakeMagics
++	signer := testSigners["ecdsa"].(AlgorithmSigner)
++	if _, err := kexAlgoMap[KeyExchangeMLKEM1024SHA384].Server(s, rand.Reader, &magics, signer, signer.PublicKey().Type()); err != nil {
++		t.Errorf("server side of the exchange: %v", err)
++	}
++}
++
++// shortPeer reads the init and answers with a ciphertext one byte short.
++func shortPeer(t *testing.T, s packetConn) {
++	t.Helper()
++	if _, err := s.readPacket(); err != nil {
++		t.Errorf("read the client's init: %v", err)
++		return
++	}
++	short := kexECDHReplyMsg{
++		HostKey:         testSigners["ecdsa"].PublicKey().Marshal(),
++		EphemeralPubKey: make([]byte, mlkem.CiphertextSize1024-1),
++		Signature:       []byte("unchecked"),
++	}
++	if err := s.writePacket(Marshal(&short)); err != nil {
++		t.Errorf("write the short reply: %v", err)
++	}
++	_, _ = s.readPacket()
++}
++
++// closingPeer reads the init and closes the connection.
++func closingPeer(t *testing.T, s packetConn) {
++	t.Helper()
++	if _, err := s.readPacket(); err != nil {
++		t.Errorf("read the client's init: %v", err)
++	}
++	_ = s.Close()
++}
++
++// withPeer runs peer on one end of a memPipe, calls client with the other end,
++// closes the client's end when client returns, waits for peer and returns
++// client's error.
++func withPeer(t *testing.T, peer mlkem1024Peer, client func(c packetConn) error) error {
++	t.Helper()
++	c, s := memPipe()
++	var wg sync.WaitGroup
++	wg.Go(func() { peer(t, s) })
++	err := client(c)
++	_ = c.Close()
++	wg.Wait()
++	_ = s.Close()
++	return err
++}
++
++// allZero reports whether every byte of every buffer is zero.
++func allZero(bufs ...[]byte) bool {
++	for _, b := range bufs {
++		if !bytes.Equal(b, make([]byte, len(b))) {
++			return false
++		}
++	}
++	return true
++}
++
++func TestMLKEM1024ClientDrawsNoKeyMaterialFromTheConfigReader(t *testing.T) {
++	r := &countingReader{}
++	err := withPeer(t, fullPeer, func(c packetConn) error {
++		var magics handshakeMagics
++		_, err := kexAlgoMap[KeyExchangeMLKEM1024SHA384].Client(c, r, &magics)
++		return err
++	})
++	if err != nil {
++		t.Fatalf("the exchange: %v", err)
++	}
++	if r.handed != 0 {
++		t.Errorf("the client's exchange read %d bytes from the reader it was passed (the handshake's Config.Rand), want none: its key comes from mlkem.GenerateKey1024", r.handed)
++	}
++}
++
++func TestTheClientOverwritesItsDecapsulationKeyOnEveryPath(t *testing.T) {
++	for _, tc := range []struct {
++		name    string
++		peer    mlkem1024Peer
++		wantErr bool
++	}{
++		{name: "the exchange completes", peer: fullPeer},
++		{name: "the server sends a short ciphertext", peer: shortPeer, wantErr: true},
++		{name: "the server closes after the init", peer: closingPeer, wantErr: true},
++	} {
++		t.Run(tc.name, func(t *testing.T) {
++			dk, err := mlkem.NewDecapsulationKey1024(fixedSeed)
++			if err != nil {
++				t.Fatal(err)
++			}
++			ekBefore := dk.EncapsulationKey().Bytes()
++			err = withPeer(t, tc.peer, func(c packetConn) error {
++				var magics handshakeMagics
++				_, err := mlkem1024Client(c, dk, &magics)
++				return err
++			})
++			if (err != nil) != tc.wantErr {
++				t.Fatalf("mlkem1024Client error = %v, want an error: %t", err, tc.wantErr)
++			}
++			if got := dk.Bytes(); !allZero(got) {
++				t.Errorf("the decapsulation key's seed after the exchange is %x, want %d zero bytes", got, mlkem.SeedSize)
++			}
++			if bytes.Equal(dk.EncapsulationKey().Bytes(), ekBefore) {
++				t.Error("the decapsulation key's encapsulation key is unchanged after the exchange, so its expanded values were not overwritten")
++			}
++		})
++	}
++}
++
++func TestMLKEM1024SharedSecretClearsKPQ(t *testing.T) {
++	kPQ := make([]byte, mlkem.SharedKeySize)
++	for i := range kPQ {
++		kPQ[i] = byte(i + 1)
++	}
++	want := make([]byte, stringLength(len(kPQ)))
++	marshalString(want, kPQ)
++
++	K := mlkem1024SharedSecret(kPQ)
++	if !bytes.Equal(K, want) {
++		t.Errorf("K = %x, want K_PQ as an SSH string %x", K, want)
++	}
++	if !allZero(kPQ) {
++		t.Errorf("K_PQ after mlkem1024SharedSecret is %x, want zeros", kPQ)
++	}
++}
++
++// forbiddenKinds are the kinds a value overwritten with zeros must not hold.
++var forbiddenKinds = map[reflect.Kind]bool{
++	reflect.Pointer: true, reflect.UnsafePointer: true, reflect.Slice: true, reflect.Map: true,
++	reflect.String: true, reflect.Interface: true, reflect.Chan: true, reflect.Func: true,
++}
++
++// holdsForbidden returns the path of the first field of t whose kind is in
++// forbiddenKinds, or "" when there is none.
++func holdsForbidden(t reflect.Type, path string) string {
++	if forbiddenKinds[t.Kind()] {
++		return path + " (" + t.Kind().String() + ")"
++	}
++	switch t.Kind() {
++	case reflect.Array:
++		return holdsForbidden(t.Elem(), path+"[]")
++	case reflect.Struct:
++		for f := range t.Fields() {
++			if p := holdsForbidden(f.Type, path+"."+f.Name); p != "" {
++				return p
++			}
++		}
++	}
++	return ""
++}
++
++func TestTheDecapsulationKeyIsOnePointerToAPointerFreeValue(t *testing.T) {
++	typ := reflect.TypeFor[mlkem.DecapsulationKey1024]()
++	if typ.Kind() != reflect.Struct || typ.NumField() != 1 {
++		t.Fatalf("%v is a %v of %d fields, want a struct of one pointer field", typ, typ.Kind(), typ.NumField())
++	}
++	field := typ.Field(0)
++	if field.Type.Kind() != reflect.Pointer {
++		t.Fatalf("%v's one field %s is a %v, want a pointer", typ, field.Name, field.Type.Kind())
++	}
++	if p := holdsForbidden(field.Type.Elem(), field.Type.Elem().String()); p != "" {
++		t.Fatalf("%v's pointee holds %s, which zeroing its bytes would corrupt or miss", typ, p)
++	}
++}
+diff --git a/ssh/server.go b/ssh/server.go
+index e090262..4690d21 100644
+--- a/ssh/server.go
++++ b/ssh/server.go
+@@ -351,6 +351,10 @@ type ServerConn struct {
+ // The returned error may be of type *ServerAuthError for
+ // authentication errors.
+ func NewServerConn(c net.Conn, config *ServerConfig) (*ServerConn, <-chan NewChannel, <-chan *Request, error) {
++	if err := config.checkEmptyMACs(); err != nil {
++		c.Close()
++		return nil, nil, nil, err
++	}
+ 	fullConf := *config
+ 	fullConf.SetDefaults()
+ 	if fullConf.MaxAuthTries == 0 {

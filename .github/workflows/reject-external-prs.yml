@@ -1,0 +1,32 @@
+name: Reject external pull requests
+
+on:
+  pull_request_target:
+    types: [opened, reopened]
+
+permissions:
+  pull-requests: write
+
+jobs:
+  reject:
+    if: github.event.pull_request.user.login != 'jonathan-whitaker'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Close external pull request
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const { owner, repo } = context.repo;
+            const issue_number = context.payload.pull_request.number;
+            await github.rest.issues.createComment({
+              owner,
+              repo,
+              issue_number,
+              body: 'External pull requests are not accepted on this fork.'
+            });
+            await github.rest.pulls.update({
+              owner,
+              repo,
+              pull_number: issue_number,
+              state: 'closed'
+            });
